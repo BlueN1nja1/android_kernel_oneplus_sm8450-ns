@@ -877,8 +877,7 @@ enum {
 
 #define RICHTAP_MMAP_BUF_SIZE   1000
 #define RICHTAP_MMAP_PAGE_ORDER   2
-#define RICHTAP_MMAP_BUF_SUM    4
-
+#define RICHTAP_MMAP_BUF_SUM    16
 #define RICHTAP_MAX_FIFO_DATA 2048
 
 #pragma pack(4)
@@ -963,6 +962,7 @@ struct haptics_chip {
 
 #ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
 	struct mutex			irq_lock;
+	struct mutex			richtap_lock;
 	bool				cancel_work;
 	uint8_t				*rtp_ptr;
 	struct mmap_buf_format		*start_buf;
@@ -4572,7 +4572,7 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 	struct haptics_chip *chip = data;
 	struct fifo_cfg *fifo;
 	struct fifo_play_status *status;
-	u32 samples_left;
+	u32 samples_left, write_len;
 	u8 *samples, val;
 	int rc, num;
 #ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
@@ -4639,39 +4639,44 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 			}
 
 			while (num_rt > 0 && atomic_read(&chip->richtap_mode) && num_write > 0) {
-				if ((chip->current_buf->length - chip->pos) <= 0) {
-					schedule_work(&chip->richtap_erase_work);
-					dev_err(chip->dev,"length=%d,pos=%d\n", chip->current_buf->length,chip->pos);
-					break;
-				}
-				if ((chip->current_buf->status == MMAP_BUF_DATA_VALID)
-					&& (num_rt >= (chip->current_buf->length - chip->pos))) {
-					samples_left = (u32)(chip->current_buf->length - chip->pos);
-					samples_left -=
-							(samples_left % HAP_PTN_FIFO_DIN_NUM);
-					rc = haptics_update_fifo_samples(chip,
-						&chip->current_buf->data[chip->pos], samples_left, true);
-					if (rc < 0) {
-						dev_err(chip->dev,
-						"richtap Update FIFO fail, rc=%d\n", rc);
-						goto unlock;
-					}
-					num_rt -= (chip->current_buf->length - chip->pos);
-					num_write--;
-					chip->current_buf->status = MMAP_BUF_DATA_INVALID;
-					chip->current_buf->length = 0;
-					chip->current_buf = chip->current_buf->kernel_next;
-					chip->pos = 0;
-					continue;
-				}
-
 				if (chip->current_buf->status == MMAP_BUF_DATA_VALID) {
+					if ((chip->current_buf->length - chip->pos) <= 0) {
+						schedule_work(&chip->richtap_erase_work);
+						dev_err(chip->dev, "length=%d,pos=%d\n",
+								chip->current_buf->length, chip->pos);
+						break;
+					}
+
+					if (num_rt >= (chip->current_buf->length - chip->pos)) {
+						samples_left = (u32)(chip->current_buf->length - chip->pos);
+						samples_left -= (samples_left % HAP_PTN_FIFO_DIN_NUM);
+						if (samples_left > 0) {
+							rc = haptics_update_fifo_samples(chip,
+															 &chip->current_buf->data[chip->pos],
+										samples_left, true);
+							if (rc < 0) {
+								dev_err(chip->dev,
+										"richtap Update FIFO fail, rc=%d\n", rc);
+								goto unlock;
+							}
+						}
+						num_rt -= (chip->current_buf->length - chip->pos);
+						num_write--;
+						chip->current_buf->status = MMAP_BUF_DATA_INVALID;
+						chip->current_buf->length = 0;
+						chip->current_buf = chip->current_buf->kernel_next;
+						chip->pos = 0;
+						continue;
+					}
+
 					num_rt -= (num_rt % HAP_PTN_FIFO_DIN_NUM);
+					if (num_rt <= 0)
+						break;
 					rc = haptics_update_fifo_samples(chip,
-						&chip->current_buf->data[chip->pos], (u32)num_rt, true);
+													 &chip->current_buf->data[chip->pos], (u32)num_rt, true);
 					if (rc < 0) {
 						dev_err(chip->dev,
-							"richtap Update FIFO fail, rc=%d\n", rc);
+								"richtap Update FIFO fail, rc=%d\n", rc);
 						goto unlock;
 					}
 					chip->pos += num_rt;
@@ -4689,7 +4694,6 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 					schedule_work(&chip->richtap_erase_work);
 					break;
 				}
-				break;
 			}
 			goto unlock;
 		}
@@ -4715,10 +4719,17 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 		 * avoid HW padding zeros during 1-byte write which would cause the HW
 		 * stop driving for the unexpected padding zeros.
 		 */
-		if (num < samples_left)
+		write_len = samples_left;
+		if (chip->hw_type == HAP520)
+			write_len = round_up(samples_left, HAP_PTN_FIFO_DIN_NUM);
+
+		if (num < write_len) {
 			num = round_down(num, HAP_PTN_FIFO_DIN_NUM);
-		else
+			if (!num)
+				goto unlock;
+		} else {
 			num = samples_left;
+		}
 
 		rc = haptics_update_fifo_samples(chip, samples, num, true);
 		if (rc < 0) {
@@ -6721,18 +6732,17 @@ static void richtap_clean_buf(struct haptics_chip *chip, int status)
 
 static int richtap_get_lra_frequency_hz(struct haptics_chip *chip, u32 *val)
 {
-	if (chip->config.cl_t_lra_us == 0)
+	u32 t_lra_us = chip->config.cl_t_lra_us ?
+	chip->config.cl_t_lra_us : chip->config.t_lra_us;
+
+	if (chip->cal_data_restore && chip->cal_data.cl_t_lra_us != 0)
+		t_lra_us = chip->cal_data.cl_t_lra_us;
+
+	if (t_lra_us == 0)
 		return -EINVAL;
 
-	*val = USEC_PER_SEC / chip->config.cl_t_lra_us;
-
-	if (chip->cal_data_restore) {
-		if (chip->cal_data.cl_t_lra_us != 0)
-			*val = USEC_PER_SEC / chip->cal_data.cl_t_lra_us;
-		else
-			*val = 0;
-		dev_err(chip->dev, "lra_frequency_hz read : %d\n", *val);
-	}
+	*val = USEC_PER_SEC / t_lra_us;
+	dev_err(chip->dev, "lra_frequency_hz read : %d\n", *val);
 
 	return 0;
 }
@@ -6798,6 +6808,8 @@ static int richtap_set_fifo(struct haptics_chip *chip, struct fifo_cfg *fifo)
 		return available;
 
 	num = min_t(u32, available, num);
+	if ((num < fifo->num_s) && (num % HAP_PTN_FIFO_DIN_NUM))
+		num = round_down(num, HAP_PTN_FIFO_DIN_NUM);
 	rc = haptics_update_fifo_samples(chip, fifo->samples, num, true);
 	if (rc < 0) {
 		dev_err(chip->dev, "write FIFO samples failed, rc=%d\n", rc);
@@ -6945,6 +6957,13 @@ static int richtap_load_prebake(struct haptics_chip *chip, u8 *data, u32 length)
 	if (rc < 0)
 		goto cleanup;
 
+	if (chip->wa_flags & TOGGLE_EN_TO_FLUSH_FIFO) {
+		rc = haptics_toggle_module_enable(chip);
+		if (rc < 0)
+			goto cleanup;
+		usleep_range(100, 101);
+	}
+
 	play->pattern_src = FIFO;
 	rc = richtap_set_fifo(chip, play->effect->fifo);
 	if (rc < 0)
@@ -6989,6 +7008,7 @@ static void richtap_work_proc(struct work_struct *work)
 		max_write_len = LIVETAP_WRITE_DATA_LENGTH_MAX;
 	else
 		max_write_len = RICHTAP_MAX_FIFO_DATA;
+	max_write_len = min_t(int, max_write_len, get_max_fifo_samples(chip));
 	chip->pos = 0;
 	count = 0;
 	chip->current_buf = chip->start_buf;
@@ -7035,7 +7055,10 @@ static void richtap_work_proc(struct work_struct *work)
 	}
 	haptics_wait_hboost_ready(chip);
 
-	ret = richtap_playback(chip, true);
+	mutex_lock(&chip->play.lock);
+	if (!chip->cancel_work)
+		ret = richtap_playback(chip, true);
+	mutex_unlock(&chip->play.lock);
 	if (ret < 0)
 		dev_err(chip->dev, "aac RichTap richtap_playback fail, rc=%d\n", ret);
 }
@@ -7084,38 +7107,54 @@ static long richtap_file_unlocked_ioctl(struct file *file, unsigned int cmd, uns
 			return -EFAULT;
 		break;
 	case RICHTAP_RTP_MODE:
-		if (copy_from_user(chip->rtp_ptr, (void __user *)arg,
-			RICHTAP_MMAP_BUF_SIZE * RICHTAP_MMAP_BUF_SUM)) {
+		if (copy_from_user(&tmp, (void __user *)arg, sizeof(uint32_t))) {
 			ret = -EFAULT;
 			break;
 		}
-		tmp = *((uint32_t *)chip->rtp_ptr);
-		if (tmp > (RICHTAP_MMAP_BUF_SIZE * RICHTAP_MMAP_BUF_SUM - 4)) {
-			dev_err(chip->dev, "aac RichTap rtp mode date len error %d\n", tmp);
+		if (tmp == 0 || tmp > (RICHTAP_MMAP_BUF_SIZE * RICHTAP_MMAP_BUF_SUM - 4)) {
+			dev_err(chip->dev, "aac RichTap rtp mode data len error %u\n", tmp);
 			ret = -EINVAL;
 			break;
 		}
+	    mutex_lock(&chip->richtap_lock);
+		chip->cancel_work = true;
+		cancel_work_sync(&chip->richtap_stream_work);
+		cancel_work_sync(&chip->richtap_erase_work);
+		chip->cancel_work = false;
+
+		if (copy_from_user(&chip->rtp_ptr[4], (u8 __user *)arg + 4, tmp)) {
+			ret = -EFAULT;
+			mutex_unlock(&chip->richtap_lock);
+			break;
+		}
+
 		mutex_lock(&play->lock);
 		haptics_stop_fifo_play(chip);
+		play->vmax_mv = chip->config.fifo_vmax_mv;
 		mutex_unlock(&play->lock);
 
 		ret = richtap_load_prebake(chip, &chip->rtp_ptr[4], tmp);
 		if (ret < 0) {
 			dev_err(chip->dev, "aac RichTap Upload FIFO data fail, ret=%d\n", ret);
+			mutex_unlock(&chip->richtap_lock);
 			break;
 		}
 
 		ret = haptics_enable_hpwr_vreg(chip, true);
 		if (ret < 0) {
 			dev_err(chip->dev, "aac RichTap en hpwr_vreg fail, rc=%d\n", ret);
+			mutex_unlock(&chip->richtap_lock);
 			break;
 		}
 		haptics_wait_hboost_ready(chip);
 
+		mutex_lock(&play->lock);
 		ret = richtap_playback(chip, true);
+		mutex_unlock(&play->lock);
 		if (ret < 0)
 			dev_err(chip->dev, "aac RichTap en hpwr_vreg fail, rc=%d\n", ret);
 		schedule_work(&chip->richtap_erase_work);
+		mutex_unlock(&chip->richtap_lock);
 		break;
 	case RICHTAP_OFF_MODE:
 		break;
@@ -7133,18 +7172,19 @@ static long richtap_file_unlocked_ioctl(struct file *file, unsigned int cmd, uns
 	case RICHTAP_SETTING_GAIN:
 		if (arg > 0x80)
 			arg = 0x80;
-		chip->play.vmax_mv = chip->config.fifo_vmax_mv * arg/ 128;
-#ifndef OPLUS_FEATURE_CHG_BASIC
+		mutex_lock(&chip->richtap_lock);
+		mutex_lock(&play->lock);
+		chip->play.vmax_mv = chip->config.fifo_vmax_mv * arg / 128;
 		haptics_set_vmax_mv(chip, chip->play.vmax_mv);
-#endif
+		mutex_unlock(&play->lock);
+		mutex_unlock(&chip->richtap_lock);
 		break;
 	case RICHTAP_STREAM_MODE:
-		if (chip->livetap_support) {
-			chip->cancel_work = true;
-			cancel_work_sync(&chip->richtap_stream_work);
-			cancel_work_sync(&chip->richtap_erase_work);
-			chip->cancel_work = false;
-		}
+		mutex_lock(&chip->richtap_lock);
+		chip->cancel_work = true;
+		cancel_work_sync(&chip->richtap_stream_work);
+		cancel_work_sync(&chip->richtap_erase_work);
+		chip->cancel_work = false;
 		richtap_clean_buf(chip, MMAP_BUF_DATA_INVALID);
 		mutex_lock(&play->lock);
 		haptics_stop_fifo_play(chip);
@@ -7152,16 +7192,14 @@ static long richtap_file_unlocked_ioctl(struct file *file, unsigned int cmd, uns
 		richtap_rc_clk_disable(chip, true);
 		atomic_set(&chip->richtap_mode, true);
 		schedule_work(&chip->richtap_stream_work);
+		mutex_unlock(&chip->richtap_lock);
 		break;
 	case RICHTAP_STOP_MODE:
-		if (chip->livetap_support) {
-			chip->cancel_work = true;
-			cancel_work_sync(&chip->richtap_stream_work);
-			cancel_work_sync(&chip->richtap_erase_work);
-			chip->cancel_work = false;
-		} else {
-			cancel_work_sync(&chip->richtap_stream_work);
-		}
+		mutex_lock(&chip->richtap_lock);
+		chip->cancel_work = true;
+		cancel_work_sync(&chip->richtap_stream_work);
+		cancel_work_sync(&chip->richtap_erase_work);
+		chip->cancel_work = false;
 		mutex_lock(&play->lock);
 		atomic_set(&chip->play.fifo_status.written_done, 1);
 		haptics_set_fifo_empty_threshold(chip, 0);
@@ -7169,6 +7207,7 @@ static long richtap_file_unlocked_ioctl(struct file *file, unsigned int cmd, uns
 		atomic_set(&chip->richtap_mode, false);
 		richtap_clean_buf(chip, MMAP_BUF_DATA_FINISHED);
 		mutex_unlock(&play->lock);
+		mutex_unlock(&chip->richtap_lock);
 		break;
 	case RICHTAP_F0_UPDATE:
 		break;
@@ -8013,7 +8052,7 @@ static bool is_swr_supported(struct haptics_chip *chip)
 static enum hrtimer_restart haptics_disable_hbst_timer(struct hrtimer *timer)
 {
 	struct haptics_chip *chip = container_of(timer,
-			struct haptics_chip, hbst_off_timer);
+											 struct haptics_chip, hbst_off_timer);
 	int rc;
 
 	rc = haptics_boost_vreg_enable(chip, false);
@@ -8318,6 +8357,7 @@ static int haptics_probe(struct platform_device *pdev)
 	}
 #ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
 	mutex_init(&chip->irq_lock);
+	mutex_init(&chip->richtap_lock);
 #endif
 	mutex_init(&chip->play.lock);
 	disable_irq_nosync(chip->fifo_empty_irq);
@@ -8356,9 +8396,9 @@ static int haptics_probe(struct platform_device *pdev)
 	/* cali time */
 	chip->config.cali_time = 150;
 	/*add qcom patch to solve F0 cali fail issue*/
-	val = ADT_BRK_DUTY_EN_BIT|ADT_DRV_DUTY_62_5|ADT_BRK_DUTY_75;
+	val = ADT_BRK_DUTY_EN_BIT | (DRV_DUTY_75_PCT << DRV_DUTY_SHIFT) | ADT_BRK_DUTY_75;
 	rc = haptics_write(chip, chip->cfg_addr_base,
-				HAP_CFG_DRV_DUTY_CFG_REG, &val, 1);
+					   HAP_CFG_DRV_DUTY_CFG_REG, &val, 1);
 
 	val = 0x32;
 	rc = haptics_write(chip, chip->cfg_addr_base,
