@@ -2054,6 +2054,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	struct qcom_slim_ngd_ctrl *ctrl;
 	struct resource *remote_res;
 	char ipc_err_log_name[30];
+	int irq;
 	int ret;
 	struct pdr_service *pds;
 
@@ -2067,20 +2068,21 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	if (IS_ERR(ctrl->base))
 		return PTR_ERR(ctrl->base);
 
-	ret = platform_get_irq(pdev, 0);
-	if (ret < 0)
-		return ret;
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
 
-	ctrl->irq = ret;
+	ctrl->irq = irq;
 	ret = devm_request_irq(dev, ctrl->irq, qcom_slim_ngd_interrupt,
-			       IRQF_TRIGGER_HIGH, "slim-ngd", ctrl);
+						   IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
+						"slim-ngd", ctrl);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "request IRQ failed\n");
-	ctrl->irq_disabled = false;
+	ctrl->irq_disabled = true;
 
 	ctrl->r_mem.is_r_mem = false;
 	remote_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
-				"slimbus_remote_mem");
+											  "slimbus_remote_mem");
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret) {
@@ -2092,7 +2094,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		ctrl->r_mem.is_r_mem = true;
 		ctrl->r_mem.r_pbase = (unsigned long long)remote_res->start;
 		ctrl->r_mem.r_vbase = devm_ioremap(&pdev->dev,
-				remote_res->start, resource_size(remote_res));
+										   remote_res->start, resource_size(remote_res));
 		if (!ctrl->r_mem.r_vbase) {
 			dev_err(&pdev->dev, "Remote mem ioremap failed\n");
 			return -ENOMEM;
@@ -2105,11 +2107,11 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	}
 
 	ctrl->wait_for_adsp_up = of_property_read_bool(pdev->dev.of_node,
-					"qcom,wait_for_adsp_up");
+												   "qcom,wait_for_adsp_up");
 
 	/* Create IPC log context */
 	ctrl->ipc_slimbus_log = ipc_log_context_create(IPC_SLIMBUS_LOG_PAGES,
-						dev_name(&pdev->dev), 0);
+												   dev_name(&pdev->dev), 0);
 	if (!ctrl->ipc_slimbus_log) {
 		dev_err(&pdev->dev, "error creating ipc_logging context\n");
 	} else {
@@ -2117,128 +2119,132 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		ctrl->ipc_log_mask = INFO_LEV;
 		ctrl->default_ipc_log_mask = INFO_LEV;
 		SLIM_INFO(ctrl, "start logging for slim dev %s\n",
-				dev_name(&pdev->dev));
+				  dev_name(&pdev->dev));
 	}
 
 	/* Create Error IPC log context */
 	memset(ipc_err_log_name, 0, sizeof(ipc_err_log_name));
 	scnprintf(ipc_err_log_name, sizeof(ipc_err_log_name), "%s%s",
-						dev_name(&pdev->dev), "_err");
+			  dev_name(&pdev->dev), "_err");
 	ctrl->ipc_slimbus_log_err =
-		ipc_log_context_create(IPC_SLIMBUS_LOG_PAGES,
-						ipc_err_log_name, 0);
+	ipc_log_context_create(IPC_SLIMBUS_LOG_PAGES,
+						   ipc_err_log_name, 0);
 	if (!ctrl->ipc_slimbus_log_err)
 		dev_err(&pdev->dev,
-			"error creating ipc_error_logging context\n");
-	else
-		SLIM_INFO(ctrl, "start error logging for slim dev %s\n",
-				ipc_err_log_name);
+				"error creating ipc_error_logging context\n");
+		else
+			SLIM_INFO(ctrl, "start error logging for slim dev %s\n",
+					  ipc_err_log_name);
 
-	ret = sysfs_create_file(&pdev->dev.kobj, &dev_attr_debug_mask.attr);
-	if (ret) {
-		dev_err(&pdev->dev, "Failed to create sysfs ret:%d\n", ret);
-		ctrl->sysfs_created = false;
-	} else {
-		ctrl->sysfs_created = true;
-	}
+			ret = sysfs_create_file(&pdev->dev.kobj, &dev_attr_debug_mask.attr);
+		if (ret) {
+			dev_err(&pdev->dev, "Failed to create sysfs ret:%d\n", ret);
+			ctrl->sysfs_created = false;
+		} else {
+			ctrl->sysfs_created = true;
+		}
 
-	ctrl->dev = dev;
-	ctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
-	ctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);
-	if (IS_ERR(ctrl->notifier)) {
-		ret = PTR_ERR(ctrl->notifier);
-		dev_err(dev, "Failed to register SSR notification: %d\n", ret);
-		goto remove_ipc_sysfs;
-	}
+		ctrl->dev = dev;
 
-	ctrl->framer.rootfreq = SLIM_ROOT_FREQ >> 3;
-	ctrl->framer.superfreq =
+		ctrl->framer.rootfreq = SLIM_ROOT_FREQ >> 3;
+		ctrl->framer.superfreq =
 		ctrl->framer.rootfreq / SLIM_CL_PER_SUPERFRAME_DIV8;
 
-	ctrl->ctrl.a_framer = &ctrl->framer;
-	ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
-	ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
-	ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;
-	ctrl->ctrl.disable_stream = qcom_slim_ngd_disable_stream;
-	ctrl->ctrl.xfer_msg = qcom_slim_ngd_xfer_msg;
-	ctrl->ctrl.wakeup = NULL;
-	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+		ctrl->ctrl.a_framer = &ctrl->framer;
+		ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
+		ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
+		ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;
+		ctrl->ctrl.disable_stream = qcom_slim_ngd_disable_stream;
+		ctrl->ctrl.xfer_msg = qcom_slim_ngd_xfer_msg;
+		ctrl->ctrl.wakeup = NULL;
+		ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
 
-	mutex_init(&ctrl->tx_lock);
-	mutex_init(&ctrl->suspend_resume_lock);
-	mutex_init(&ctrl->ssr_lock);
-	mutex_init(&ctrl->qmi_handle_lock);
-	spin_lock_init(&ctrl->tx_buf_lock);
-	init_completion(&ctrl->reconf);
-	init_completion(&ctrl->ctrl_up);
-	init_completion(&ctrl->qmi.qmi_comp);
-	init_completion(&ctrl->qmi_up);
-	init_completion(&ctrl->xfer_done);
-	init_completion(&ctrl->sync_done);
+		mutex_init(&ctrl->tx_lock);
+		mutex_init(&ctrl->suspend_resume_lock);
+		mutex_init(&ctrl->ssr_lock);
+		mutex_init(&ctrl->qmi_handle_lock);
+		spin_lock_init(&ctrl->tx_buf_lock);
+		init_completion(&ctrl->reconf);
+		init_completion(&ctrl->ctrl_up);
+		init_completion(&ctrl->qmi.qmi_comp);
+		init_completion(&ctrl->qmi_up);
+		init_completion(&ctrl->xfer_done);
+		init_completion(&ctrl->sync_done);
 
-	ctrl->pdr = pdr_handle_alloc(slim_pd_status, ctrl);
-	if (IS_ERR(ctrl->pdr)) {
-		ret = dev_err_probe(dev, PTR_ERR(ctrl->pdr),
-				    "Failed to init PDR handle ret:%d\n", ret);
-		goto err_pdr_alloc;
-	}
+		ctrl->pdr = pdr_handle_alloc(slim_pd_status, ctrl);
+		if (IS_ERR(ctrl->pdr)) {
+			ret = dev_err_probe(dev, PTR_ERR(ctrl->pdr),
+								"Failed to init PDR handle\n");
+			goto remove_ipc_sysfs;
+		}
 
-	pds = pdr_add_lookup(ctrl->pdr, "avs/audio", "msm/adsp/audio_pd");
-	if (IS_ERR(pds) && PTR_ERR(pds) != -EALREADY) {
-		ret = dev_err_probe(dev, PTR_ERR(pds), "pdr add lookup failed ret:%d\n", ret);
-		goto err_pdr_lookup;
-	}
+		ret = of_qcom_slim_ngd_register(dev, ctrl);
+		if (ret) {
+			SLIM_ERR(ctrl, "qcom_slim_ngd_register failed ret:%d\n", ret);
+			goto err_pdr_release;
+		}
 
-	ret = of_qcom_slim_ngd_register(dev, ctrl);
-	if (ret) {
-		SLIM_ERR(ctrl, "qcom_slim_ngd_register failed ret:%d\n", ret);
-		goto err_pdr_lookup;
-	}
+		pds = pdr_add_lookup(ctrl->pdr, "avs/audio", "msm/adsp/audio_pd");
+		if (IS_ERR(pds) && PTR_ERR(pds) != -EALREADY) {
+			ret = dev_err_probe(dev, PTR_ERR(pds), "pdr add lookup failed\n");
+			goto err_unregister_ngd;
+		}
 
-	SLIM_INFO(ctrl, "NGD SB controller is up!\n");
-	return 0;
+		ctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
+		ctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);
+		if (IS_ERR(ctrl->notifier)) {
+			ret = PTR_ERR(ctrl->notifier);
+			dev_err(dev, "Failed to register SSR notification: %d\n", ret);
+			goto err_unregister_ngd;
+		}
 
-err_pdr_lookup:
-	pdr_handle_release(ctrl->pdr);
+		qcom_slim_ngd_enable_irq(ctrl);
 
-err_pdr_alloc:
-	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
+		SLIM_INFO(ctrl, "NGD SB controller is up!\n");
+		return 0;
 
-remove_ipc_sysfs:
-	if (ctrl->ipc_slimbus_log)
-		ipc_log_context_destroy(ctrl->ipc_slimbus_log);
+		err_unregister_ngd:
+		qcom_slim_ngd_unregister(ctrl);
+		err_pdr_release:
+		pdr_handle_release(ctrl->pdr);
+		remove_ipc_sysfs:
+		if (ctrl->ipc_slimbus_log)
+			ipc_log_context_destroy(ctrl->ipc_slimbus_log);
 
 	if (ctrl->sysfs_created)
 		sysfs_remove_file(&pdev->dev.kobj,
-				  &dev_attr_debug_mask.attr);
+						  &dev_attr_debug_mask.attr);
 
-	return ret;
+		return ret;
 }
 
-static int qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
+static void qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = platform_get_drvdata(pdev);
 
+	pdr_handle_release(ctrl->pdr);
+	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
+
 	qcom_slim_ngd_unregister(ctrl);
+
 	if (ctrl->sysfs_created)
 		sysfs_remove_file(&pdev->dev.kobj,
-				  &dev_attr_debug_mask.attr);
+						  &dev_attr_debug_mask.attr);
 
-	ipc_log_context_destroy(ctrl->ipc_slimbus_log);
-	ctrl->ipc_slimbus_log = NULL;
-
-	return 0;
+		if (ctrl->ipc_slimbus_log) {
+			ipc_log_context_destroy(ctrl->ipc_slimbus_log);
+			ctrl->ipc_slimbus_log = NULL;
+		}
 }
 
-static int qcom_slim_ngd_remove(struct platform_device *pdev)
+static void qcom_slim_ngd_remove(struct platform_device *pdev)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = platform_get_drvdata(pdev);
 
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
-	pdr_handle_release(ctrl->pdr);
-	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
 	slim_unregister_controller(&ctrl->ctrl);
+	qcom_slim_ngd_enable(ctrl, false);
 	qcom_slim_ngd_exit_dma(ctrl);
 	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
 	if (ctrl->mwq)
@@ -2246,7 +2252,6 @@ static int qcom_slim_ngd_remove(struct platform_device *pdev)
 
 	kfree(ctrl->ngd);
 	ctrl->ngd = NULL;
-	return 0;
 }
 
 static int __maybe_unused qcom_slim_ngd_runtime_idle(struct device *dev)
@@ -2308,7 +2313,7 @@ static const struct dev_pm_ops qcom_slim_ngd_dev_pm_ops = {
 
 static struct platform_driver qcom_slim_ngd_ctrl_driver = {
 	.probe = qcom_slim_ngd_ctrl_probe,
-	.remove = qcom_slim_ngd_ctrl_remove,
+	.remove_new = qcom_slim_ngd_ctrl_remove,
 	.driver	= {
 		.name = "qcom,slim-ngd-ctrl",
 		.of_match_table = qcom_slim_ngd_dt_match,
@@ -2317,7 +2322,7 @@ static struct platform_driver qcom_slim_ngd_ctrl_driver = {
 
 static struct platform_driver qcom_slim_ngd_driver = {
 	.probe = qcom_slim_ngd_probe,
-	.remove = qcom_slim_ngd_remove,
+	.remove_new = qcom_slim_ngd_remove,
 	.driver	= {
 		.name = QCOM_SLIM_NGD_DRV_NAME,
 		.pm = &qcom_slim_ngd_dev_pm_ops,
