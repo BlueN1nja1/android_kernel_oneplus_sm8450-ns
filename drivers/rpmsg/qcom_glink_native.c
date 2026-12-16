@@ -2557,10 +2557,27 @@ static void qcom_glink_rx_close_ack(struct qcom_glink *glink, unsigned int lcid)
 	/* Don't remove from lcids yet - keep it until fully closed */
 	spin_unlock_irqrestore(&glink->idr_lock, flags);
 
-	/* Decouple the potential rpdev from the channel */
-	qcom_glink_remove_rpmsg_device(glink, channel);
+	is_fully_closed = qcom_glink_channel_update_local_state(channel, GLINK_CHANNEL_CLOSED);
 
-	kref_put(&channel->refcount, qcom_glink_channel_release);
+	/* Only clear lcid when channel is fully closed (local and remote) */
+	if (is_fully_closed) {
+		spin_lock_irqsave(&glink->idr_lock, flags);
+		idr_remove(&glink->lcids, channel->lcid);
+		channel->lcid = 0;
+		idr_remove(&glink->rcids, channel->rcid);
+		channel->rcid = 0;
+		spin_unlock_irqrestore(&glink->idr_lock, flags);
+
+		/* Reinit any variables that are important to endpoint creation */
+		reinit_completion(&channel->open_ack);
+		channel->channel_ready = false;
+
+		kref_put(&channel->refcount, qcom_glink_channel_release);
+
+		CH_INFO(channel, "Channel fully closed, lcid cleared\n");
+	} else {
+		CH_INFO(channel, "Channel not fully closed yet, keeping lcid=%d\n", channel->lcid);
+	}
 }
 
 static void qcom_glink_work(struct work_struct *work)

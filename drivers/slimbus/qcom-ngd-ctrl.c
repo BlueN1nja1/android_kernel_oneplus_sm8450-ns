@@ -2215,7 +2215,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		sysfs_remove_file(&pdev->dev.kobj,
 						  &dev_attr_debug_mask.attr);
 
-		return ret;
+	return ret;
 }
 
 static void qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
@@ -2231,10 +2231,10 @@ static void qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
 		sysfs_remove_file(&pdev->dev.kobj,
 						  &dev_attr_debug_mask.attr);
 
-		if (ctrl->ipc_slimbus_log) {
-			ipc_log_context_destroy(ctrl->ipc_slimbus_log);
-			ctrl->ipc_slimbus_log = NULL;
-		}
+	if (ctrl->ipc_slimbus_log) {
+		ipc_log_context_destroy(ctrl->ipc_slimbus_log);
+		ctrl->ipc_slimbus_log = NULL;
+	}
 }
 
 static void qcom_slim_ngd_remove(struct platform_device *pdev)
