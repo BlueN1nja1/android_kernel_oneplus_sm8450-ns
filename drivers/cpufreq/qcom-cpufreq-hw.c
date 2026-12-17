@@ -804,7 +804,7 @@ error:
 	return ret;
 }
 
-static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
+static int qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 {
 	struct device *cpu_dev = get_cpu_device(policy->cpu);
 
@@ -812,6 +812,8 @@ static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 	dev_pm_opp_remove_all_dynamic(cpu_dev);
 	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
 	kfree(policy->freq_table);
+
+	return 0;
 }
 
 static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
